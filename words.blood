@@ -1,0 +1,196 @@
+/// Words, letter case and white space, as Python's `re` and `str` see them.
+namespace spell
+
+/// One character: its code point and its length in bytes.
+@derive(Copy)
+struct Char { c: u32, len: u64 }
+
+/// A run of letters, digits, `_`, `-`, `'` and `’`. `start == end` when there are no more.
+@derive(Copy)
+struct Word {
+    start: u64
+    end: u64
+    hash: u64
+    ascii: bool
+}
+
+const HASH_SEED: u64 = 0xcbf29ce484222325
+const HASH_PRIME: u64 = 0x100000001b3
+
+/// The character at `i` of valid UTF-8.
+fn char_at(d: [u8], i: u64) -> Char {
+    let a = d[i].to_u32()
+    if a < 128 { return Char { c: a, len: 1 } }
+    if a < 224 { return Char { c: (a & 31) << 6 | (d[i + 1].to_u32() & 63), len: 2 } }
+    if a < 240 { return Char { c: (a & 15) << 12 | (d[i + 1].to_u32() & 63) << 6 | (d[i + 2].to_u32() & 63), len: 3 } }
+    Char { c: (a & 7) << 18 | (d[i + 1].to_u32() & 63) << 12 | (d[i + 2].to_u32() & 63) << 6 | (d[i + 3].to_u32() & 63), len: 4 }
+}
+
+/// The character that ends at `i`, which is above 0.
+fn char_before(d: [u8], i: u64) -> Char {
+    let at = i - 1
+    while at > 0 && (d[at] & 192) == 128 { at -= 1 }
+    char_at(d, at)
+}
+
+/// Python's `\w`.
+fn is_letter(c: u32) -> bool {
+    if c < 128 { let f = FOLD[c.to_u64()]; return f != 0 && f != '-' && f != '\'' }
+    let lo: u64 = 0
+    let hi: u64 = WORD_RUNS.len() / 2
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if c > WORD_RUNS[mid * 2 + 1] { lo = mid + 1 } else { hi = mid }
+    }
+    lo < WORD_RUNS.len() / 2 && c >= WORD_RUNS[lo * 2]
+}
+
+fn in_word(c: u32) -> bool { if c < 128 { FOLD[c.to_u64()] != 0 } else { c == 0x2019 || is_letter(c) } }
+
+fn is_space(c: u32) -> bool { (c >= 28 && c <= 31) || std.text.is_whitespace(std.text.Char(c)) }
+
+/// Hashes a key the way `next_word` hashes a word.
+@overflow(wrap)
+fn hash_of(d: [u8]) -> u64 {
+    let h = HASH_SEED
+    for b in d { h = (h ^ lower_byte(b).to_u64()) * HASH_PRIME }
+    h ^ (h >> 29)
+}
+
+fn lower_byte(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { b + 32 } else { b } }
+
+/// The next word at or after `from`. `hash` is only set for ASCII words.
+@overflow(wrap)
+fn next_word(d: [u8], from: u64) -> Word {
+    let n = d.len()
+    let i = from
+    while i < n {
+        let f = FOLD[d[i].to_u64()]
+        if f == 0 { i += 1; continue }
+        if f == 255 {
+            let c = char_at(d, i)
+            if !in_word(c.c) { i += c.len; continue }
+        }
+        break
+    }
+    let start = i
+    let h = HASH_SEED
+    let ascii = true
+    while i < n {
+        let f = FOLD[d[i].to_u64()]
+        if f == 0 { break }
+        if f == 255 {
+            let c = char_at(d, i)
+            if !in_word(c.c) { break }
+            ascii = false
+            i += c.len
+            continue
+        }
+        h = (h ^ f.to_u64()) * HASH_PRIME
+        i += 1
+    }
+    Word { start, end: i, hash: h ^ (h >> 29), ascii }
+}
+
+/// `d` without white space at the end: the new length.
+fn trimmed_len(d: [u8]) -> u64 {
+    let end = d.len()
+    while end > 0 {
+        let c = char_before(d, end)
+        if !is_space(c.c) { break }
+        end -= if c.c < 128 { 1 } else if c.c < 2048 { 2 } else { 3 }
+    }
+    end
+}
+
+fn trim_right(d: [u8]) -> str { text_of(d[0..trimmed_len(d)]) }
+
+fn trim(d: [u8]) -> str {
+    let end = trimmed_len(d)
+    let at: u64 = 0
+    while at < end {
+        let c = char_at(d, at)
+        if !is_space(c.c) { break }
+        at += c.len
+    }
+    text_of(d[at..end])
+}
+
+/// Owned text from bytes known to be UTF-8.
+fn text_of(d: [u8]) -> str { std.text.from_utf8_lossy(d) }
+
+fn lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    lower_into(s, mut out)
+    text_of(out)
+}
+
+fn lower_into(d: [u8], mut out: std.bytes.Bytes) {
+    let i: u64 = 0
+    while i < d.len() {
+        if d[i] < 128 { out.push_byte(lower_byte(d[i])); i += 1; continue }
+        let c = char_at(d, i)
+        i += c.len
+        out.push_scalar(std.text.lower_char(std.text.Char(c.c)))
+    }
+}
+
+fn upper(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for c in s.chars() {
+        if c == 0xdf { out.push_str("SS") } else { out.push_scalar(std.text.upper_char(c)) }
+    }
+    text_of(out)
+}
+
+fn capitalize(s: str) -> str {
+    if s.is_empty() { return "" }
+    let first = char_at(s, 0).len
+    let out = upper(s[0..first].clone())
+    out.push(lower(s[first..s.len()].clone()))
+    out
+}
+
+/// Gives `fix` the case of `word`: Capitalized, UPPER, or as the dictionary has it.
+fn fix_case(word: str, fix: str) -> str {
+    if word == capitalize(word) {
+        let out = ""
+        let first = true
+        for w in fix.split(",") {
+            if !first { out.push(", ") }
+            first = false
+            out.push(capitalize(trim(w)))
+        }
+        return out
+    }
+    if word == upper(word) { return upper(fix) }
+    fix.clone()
+}
+
+/// Whether `\b` holds at `i`.
+fn is_edge(d: [u8], i: u64) -> bool {
+    let before = i > 0 && is_letter(char_before(d, i).c)
+    let after = i < d.len() && is_letter(char_at(d, i).c)
+    before != after
+}
+
+/// Replaces every `\bword\b` in `line`.
+fn replace_word(line: str, word: str, fix: str) -> str {
+    let d: [u8] = line
+    let out = std.bytes.Bytes.with_capacity(line.len() + fix.len())
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < d.len() {
+        let hit = std.bytes.find(d, at, d.len(), word)
+        if hit >= d.len() { break }
+        let end = hit + word.len()
+        if is_edge(d, hit) && is_edge(d, end) {
+            out.push_bytes(d[from..hit])
+            out.push_str(fix)
+            from = end
+            at = end
+        } else { at = hit + char_at(d, hit).len }
+    }
+    out.push_bytes(d[from..d.len()])
+    text_of(out)
+}

@@ -1,0 +1,279 @@
+/// Checks one text and prints or corrects what it finds.
+///
+/// The fast part looks only for words that are in the dictionary. Everything that needs a whole line (comments that
+/// ignore, addresses, context, corrections) runs for the few lines that have such a word.
+namespace spell
+
+/// How to check: the options after reading, ready to use.
+struct Rules {
+    dict: Dict
+    cased: Set<str>
+    excluded: Set<str>
+    address_words: Set<str>
+    skip: Globs
+    /// `--ignore-regex`
+    blank: Option<regex.Matcher>
+    write: bool
+    names: bool
+    hidden: bool
+    sic: bool
+    single_line: bool
+    quiet: u64
+    context: Option<(u64, u64)>
+    paint: Paint
+}
+
+struct Paint { file: str, wrong: str, right: str, off: str }
+
+fn Paint.new(on: bool) -> Paint {
+    if on { Paint { file: "\x1b[33m", wrong: "\x1b[31m", right: "\x1b[32m", off: "\x1b[0m" } }
+    else { Paint { file: "", wrong: "", right: "", off: "" } }
+}
+
+const QUIET_ENCODING: u64 = 1
+const QUIET_BINARY: u64 = 2
+const QUIET_DISABLED: u64 = 4
+const QUIET_CHOICES: u64 = 8
+const QUIET_FIXED: u64 = 16
+const QUIET_CONFIG: u64 = 32
+
+/// What the whole run has found so far.
+struct Totals {
+    bad: u64
+    /// Possible corrections by word, for `--summary`.
+    counts: Map<str, u64>
+    out: std.io.StdoutWriter
+}
+
+/// A corrected line: the bytes it replaces and its new text.
+struct Edit { from: u64, to: u64, text: str }
+
+struct Change { line: u64, wrong: str, right: str }
+
+struct Edits { lines: Vec<Edit>, changes: Vec<Change> }
+
+fn is_break(b: u8, cr: bool) -> bool { b == '\n' || (cr && b == '\r') }
+
+/// The start of the line that holds `at`. In files `\r` ends a line too (`cr`); in standard input only `\n` does.
+fn line_start(d: [u8], at: u64, cr: bool) -> u64 {
+    let i = at
+    while i > 0 && !is_break(d[i - 1], cr) { i -= 1 }
+    i
+}
+
+fn line_end(d: [u8], at: u64, cr: bool) -> u64 {
+    if cr { std.bytes.find_byte2(d, at, d.len(), '\n', '\r') } else { std.bytes.find_byte(d, at, d.len(), '\n') }
+}
+
+/// The start of the line after the one that ends at `end`.
+fn after_break(d: [u8], end: u64, cr: bool) -> u64 {
+    if cr && end + 1 < d.len() && d[end] == '\r' && d[end + 1] == '\n' { end + 2 } else { std.num.min(end + 1, d.len()) }
+}
+
+/// The start of the line before the one that starts at `start`, which is above 0.
+fn previous_start(d: [u8], start: u64, cr: bool) -> u64 { line_start(d, previous_end(d, start, cr), cr) }
+
+fn previous_end(d: [u8], start: u64, cr: bool) -> u64 { if cr && start > 1 && d[start - 1] == '\n' && d[start - 2] == '\r' { start - 2 } else { start - 1 } }
+
+/// The line breaks in `d[from..to]`, where `to` is the start of a line.
+@overflow(wrap)
+fn count_breaks(d: [u8], from: u64, to: u64, cr: bool) -> u64 {
+    let n: u64 = 0
+    let returns: u64 = 0
+    for b in d[from..to] { if b == '\n' { n += 1 }; if b == '\r' { returns += 1 } }
+    if !cr || returns == 0 { return n }
+    for i in from..to { if d[i] == '\r' && !(i + 1 < to && d[i + 1] == '\n') { n += 1 } }
+    n
+}
+
+/// Checks `d`, which is valid UTF-8, and gathers the corrections.
+fn check_text(r: Rules, mut t: Totals, name: str, d: [u8], cr: bool) -> Edits needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let e = Edits { lines: [], changes: [] }
+    // These options can uncover words that are not in the plain text, so every line gets a closer look.
+    let every = r.blank.is_some() || r.address_words.contains("*")
+    let at: u64 = 0
+    let number: u64 = 0
+    let counted: u64 = 0
+    while at < d.len() {
+        let start = at
+        let end = at
+        if every { end = line_end(d, at, cr) } else {
+            let w = r.dict.next_hit(d, at)
+            if w.start == w.end { break }
+            start = line_start(d, w.start, cr)
+            end = line_end(d, w.end, cr)
+        }
+        number += count_breaks(d, counted, start, cr)
+        counted = start
+        check_line(r, mut t, mut e, name, d, start, end, number, cr)?
+        at = after_break(d, end, cr)
+    }
+    e
+}
+
+fn check_line(r: Rules, mut t: Totals, mut e: Edits, name: str, d: [u8], start: u64, end: u64, number: u64, cr: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let line = trim_right(d[start..end])
+    if line.is_empty() || r.excluded.contains(line) { return }
+    let spared: Vec<str> = []
+    if line.contains(TAG) {
+        if directive(line, TAG) is .Some(words) {
+            if words.is_empty() { return }
+            for w in words { spared.push(w.clone()) }
+        }
+        if directive(line, NEXT_TAG) is .Some(words) { for w in words { spared.push(w.clone()) } }
+    }
+    if start > 0 {
+        let above = trim_right(d[previous_start(d, start, cr)..previous_end(d, start, cr)])
+        if above.contains(NEXT_TAG) {
+            if directive(above, NEXT_TAG) is .Some(words) {
+                if words.is_empty() { return }
+                for w in words { spared.push(w.clone()) }
+            }
+        }
+    }
+    let any_address = r.address_words.contains("*")
+    if any_address { line = blanked(line, addresses(line)) }
+    let text = blank_out(r, line)
+    let words = all_words(text)
+    if !r.address_words.is_empty() && !any_address {
+        for a in addresses(line) {
+            let address = blank_out(r, text_of(std.bytes.of_str(line).view_of()[a.from..a.to]))
+            for w in all_words(address) {
+                let word = address[w.start..w.end].clone()
+                if !r.address_words.contains(word) { continue }
+                for i in 0..words.len() {
+                    if text[words[i].start..words[i].end] == word { let _ = try words.remove(i); break }
+                }
+            }
+        }
+    }
+    let fixed: Vec<str> = []
+    let edited: Option<str> = .None
+    for w in words {
+        let word = text[w.start..w.end].clone()
+        let low = lower(word)
+        let slot = r.dict.slot(low)
+        if slot == 0 || r.cased.contains(word) || spared.contains(low) { continue }
+        // `\n` and the like before a word: "\nadd" is not "nadd".
+        let from = if r.blank.is_some() { same_place(text, w.start, line) } else { w.start }
+        if from > 0 && line.byte(from - 1) == '\\' && "abfnrtv".contains(word[0..char_at(word, 0).len].clone()) {
+            if !r.dict.has(low[1..low.len()].clone()) { continue }
+        }
+        if r.sic && has_sic(line, if r.blank.is_some() { same_place(text, w.end, line) } else { w.end }) { continue }
+        let found = r.dict.entry(slot)
+        let right = fix_case(word, found.data)
+        if found.fix { t.count(low) }
+        if fixed.contains(word) { continue }
+        if r.write && found.fix {
+            let now = if edited is .Some(s) { s.clone() } else { text_of(d[start..end]) }
+            edited = .Some(replace_word(now, word, right))
+            e.changes.push(Change { line: number + 1, wrong: word.clone(), right })
+            fixed.push(word)
+            continue
+        }
+        let .Some(note) = reason_note(r, found) else { continue }
+        t.bad += 1
+        if r.context is .Some(c) { print_context(r, mut t, e, edited, d, start, end, c, cr)? }
+        let p = r.paint
+        if name != "-" { t.out.write_str("${p.file}$name${p.off}:")? }
+        t.out.write_str("${p.file}${number + 1}${p.off}: ")?
+        if name == "-" && !r.single_line { t.out.write_str("${trim(line)}\n\t")? }
+        t.out.write_str("${p.wrong}$word${p.off} ==> ${p.right}$right${p.off}$note\n")?
+    }
+    if edited is .Some(s) { e.lines.push(Edit { from: start, to: end, text: s.clone() }) }
+}
+
+/// The text after a finding, or `None` when `--quiet-level` hides it.
+fn reason_note(r: Rules, found: Entry) -> Option<str> {
+    if found.reason.is_empty() { return if (r.quiet & QUIET_CHOICES) != 0 { .None } else { .Some("") } }
+    if (r.quiet & QUIET_DISABLED) != 0 { .None } else { .Some("  | ${r.paint.file}${found.reason}${r.paint.off}") }
+}
+
+/// The place in `line` that is as many characters in as `at` is in `text`.
+///
+/// The original looks for `\\` and `[sic]` in the line as it was before `--ignore-regex`, but at the word's place after
+/// it. That can miss, and is kept so that both report the same.
+fn same_place(text: [u8], at: u64, line: [u8]) -> u64 {
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < at && j < line.len() { i += char_at(text, i).len; j += char_at(line, j).len }
+    j
+}
+
+fn all_words(text: str) -> Vec<Word> {
+    let out: Vec<Word> = []
+    let at: u64 = 0
+    while true {
+        let w = next_word(text, at)
+        if w.start == w.end { break }
+        out.push(w)
+        at = w.end
+    }
+    out
+}
+
+/// Applies `--ignore-regex`.
+fn blank_out(r: Rules, line: str) -> str {
+    if r.blank is .Some(m) {
+        let ranges: Vec<Range> = []
+        let all = regex.pike_captures_all_bytes(m, line)
+        for i in 0..all.len() {
+            if all[i].get(0) is .Some(s) { ranges.push(Range { from: s.lo, to: s.hi }) }
+        }
+        return blanked(line, ranges)
+    }
+    line.clone()
+}
+
+/// A line as it stands now, with the corrections made so far.
+fn current(e: Edits, d: [u8], start: u64, end: u64) -> str {
+    let i = e.lines.len()
+    while i > 0 && e.lines[i - 1].from >= start {
+        i -= 1
+        if e.lines[i].from == start { return trim_right(e.lines[i].text) }
+    }
+    trim_right(d[start..end])
+}
+
+fn print_context(r: Rules, mut t: Totals, e: Edits, edited: Option<str>, d: [u8], start: u64, end: u64, c: (u64, u64), cr: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let before: Vec<str> = []
+    let at = start
+    while before.len() < c.0 && at > 0 {
+        let from = previous_start(d, at, cr)
+        before.push(current(e, d, from, previous_end(d, at, cr)))
+        at = from
+    }
+    before.reverse()
+    for l in before { t.out.write_str(": $l\n")? }
+    let now = if edited is .Some(s) { trim_right(s) } else { trim_right(d[start..end]) }
+    t.out.write_str("> $now\n")?
+    let next = after_break(d, end, cr)
+    let left = c.1
+    while left > 0 && next < d.len() {
+        let stop = line_end(d, next, cr)
+        t.out.write_str(": ${trim_right(d[next..stop])}\n")?
+        next = after_break(d, stop, cr)
+        left -= 1
+    }
+}
+
+fn Totals.count(mut t: Totals, word: str) {
+    t.counts.insert(word.clone(), (t.counts.lookup(word) ?? 0) + 1)
+}
+
+/// Checks the name of a file, for `--check-filenames`.
+fn check_name(r: Rules, mut t: Totals, name: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let text = blank_out(r, name)
+    for w in all_words(text) {
+        let word = text[w.start..w.end].clone()
+        let low = lower(word)
+        let slot = r.dict.slot(low)
+        if slot == 0 || r.cased.contains(word) { continue }
+        let found = r.dict.entry(slot)
+        if found.fix { t.count(low) }
+        let .Some(note) = reason_note(r, found) else { continue }
+        t.bad += 1
+        let p = r.paint
+        t.out.write_str("${p.file}$name${p.off}: ${p.wrong}$word${p.off} ==> ${p.right}${fix_case(word, found.data)}${p.off}$note\n")?
+    }
+}

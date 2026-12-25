@@ -1,0 +1,107 @@
+/// Things in a line that change what is checked: `codespell:ignore` comments, `[sic]`, and web and mail addresses.
+namespace spell
+
+const TAG: str = "codespell:ignore"
+const NEXT_TAG: str = "codespell:ignore-next-line"
+
+/// Finds `tag` after a comment mark and reads the words behind it. No words means "ignore everything".
+fn directive(line: [u8], tag: str) -> Option<Vec<str>> {
+    let from: u64 = 0
+    while true {
+        let at = std.bytes.find(line, from, line.len(), tag)
+        if at >= line.len() { return .None }
+        from = at + 1
+        // A character that is neither a letter nor white space must come first.
+        let before = at
+        while before > 0 && is_space(char_before(line, before).c) { before -= width(char_before(line, before).c) }
+        if before == 0 || is_letter(char_before(line, before).c) { continue }
+        let i = at + tag.len()
+        if i < line.len() {
+            let c = char_at(line, i).c
+            if is_letter(c) || (c == '-' && tag == TAG) { continue }
+        }
+        let words: Vec<str> = []
+        let gap = i
+        while i < line.len() && is_space(char_at(line, i).c) { i += char_at(line, i).len }
+        if i == gap { return .Some(words) }
+        let start = i
+        while i < line.len() && (line[i] == ',' || is_letter(char_at(line, i).c)) { i += char_at(line, i).len }
+        for w in text_of(line[start..i]).split(",") { if !w.is_empty() { words.push(w.clone()) } }
+        return .Some(words)
+    }
+    .None
+}
+
+fn width(c: u32) -> u64 { if c < 128 { 1 } else if c < 2048 { 2 } else if c < 65536 { 3 } else { 4 } }
+
+/// Whether an editorial `[sic]` follows at `i`, after an optional closing quote.
+fn has_sic(line: [u8], i: u64) -> bool {
+    let at = i
+    while at < line.len() {
+        let c = char_at(line, at)
+        if !(is_space(c.c) || c.c == '"' || c.c == '\'' || c.c == ')' || c.c == 0x2019 || c.c == 0x201d) { break }
+        at += c.len
+    }
+    at + 5 <= line.len() && lower(text_of(line[at..at + 5])) == "[sic]"
+}
+
+@derive(Copy)
+struct Range { from: u64, to: u64 }
+
+const SCHEMES: [str; 9] = ["https://", "http://", "tftp://", "sftp://", "ftp://", "file://", "git://", "smb://", ""]
+
+fn in_mailbox(c: u32) -> bool { c == '.' || c == '%' || c == '+' || c == '-' || is_letter(c) }
+
+/// The web and mail addresses in a line, as codespell's default pattern finds them.
+fn addresses(line: [u8]) -> Vec<Range> {
+    let found: Vec<Range> = []
+    let i: u64 = 0
+    while i < line.len() {
+        if !is_edge(line, i) { i += char_at(line, i).len; continue }
+        let end = web_end(line, i)
+        if end == i { end = mail_end(line, i) }
+        if end == i { i += char_at(line, i).len; continue }
+        found.push(Range { from: i, to: end })
+        i = end
+    }
+    found
+}
+
+fn web_end(line: [u8], at: u64) -> u64 {
+    for s in SCHEMES {
+        if s.is_empty() || !line[at..line.len()].starts_with(s) { continue }
+        let i = at + s.len()
+        let start = i
+        while i < line.len() && !is_space(char_at(line, i).c) { i += char_at(line, i).len }
+        if i > start { return i }
+    }
+    at
+}
+
+fn mail_end(line: [u8], at: u64) -> u64 {
+    let i = at
+    while i < line.len() && in_mailbox(char_at(line, i).c) { i += char_at(line, i).len }
+    if i == at || i >= line.len() || line[i] != '@' { return at }
+    i += 1
+    let end = at
+    while i < line.len() {
+        let c = char_at(line, i)
+        if !(c.c == '.' || c.c == '-' || is_letter(c.c)) { break }
+        i += c.len
+        if is_letter(c.c) { end = i }
+    }
+    end
+}
+
+/// `line` with each range replaced by one space.
+fn blanked(line: [u8], ranges: Vec<Range>) -> str {
+    let out = std.bytes.Bytes.with_capacity(line.len() + ranges.len())
+    let at: u64 = 0
+    for r in ranges {
+        out.push_bytes(line[at..r.from])
+        out.push_byte(' ')
+        at = r.to
+    }
+    out.push_bytes(line[at..line.len()])
+    text_of(out)
+}

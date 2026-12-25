@@ -1,0 +1,190 @@
+/// The dictionaries in use, as one hash table that points into their text.
+///
+/// Nothing is copied: a slot holds half of the hash and where the entry's line starts, so the built-in dictionaries
+/// stay in the program file and only the table takes memory.
+namespace spell
+
+/// One slot: 32 bits of hash, 1 bit for the variant spelled with ’, 4 bits for the source, 27 bits for the offset.
+/// Sources count from 1, so an empty slot is 0.
+const ALT: u64 = 0x80000000
+const OFFSET_BITS: u64 = 27
+const OFFSET_MASK: u64 = 0x7ffffff
+/// The source number of the user's own dictionaries, which are joined into one text.
+const OWN: u64 = 9
+
+struct Dict {
+    slots: Vec<u64>
+    own: std.bytes.Bytes
+    ignored: Set<str>
+}
+
+/// What the dictionary says about one word.
+struct Entry { fix: bool, data: str, reason: str }
+
+struct BadDictionary { why: str }
+
+/// A dictionary to load: a built-in one, or a part of the user's own text.
+@derive(Copy)
+struct Source { id: u64, from: u64, to: u64 }
+
+const BUILTIN: [str; 8] = ["clear", "code", "en-GB_to_en-US", "en_to_en-OX", "informal", "names", "rare", "usage"]
+
+/// Calls `f` with the text of a source. (Blood 0.0.23 can't return a view of a constant.)
+fn with_text<R>(id: u64, own: [u8], f: [u8] -> R fails E) -> R fails E {
+    match id {
+        1 => f(CLEAR)?
+        2 => f(CODE)?
+        3 => f(GB_TO_US)?
+        4 => f(TO_OXFORD)?
+        5 => f(INFORMAL)?
+        6 => f(NAMES)?
+        7 => f(RARE)?
+        8 => f(USAGE)?
+        _ => f(own)?
+    }
+}
+
+fn builtin(name: str) -> Option<Source> {
+    for i in 0..BUILTIN.len() {
+        if BUILTIN[i] == name { return .Some(Source { id: i + 1, from: 0, to: with_text(i + 1, "") { t => t.len() } }) }
+    }
+    .None
+}
+
+/// Whether the entry a slot points to is for `w`. ASCII letters match in either case.
+fn is_entry_for(slot: u64, w: [u8], own: [u8]) -> bool {
+    with_text(source_of(slot), own) { t => is_key_at(t, slot & OFFSET_MASK, (slot & ALT) != 0, w) }
+}
+
+fn source_of(slot: u64) -> u64 { (slot & (ALT - 1)) >> OFFSET_BITS }
+
+@overflow(wrap)
+fn is_key_at(t: [u8], from: u64, alt: bool, w: [u8]) -> bool {
+    let k = from
+    let i: u64 = 0
+    while i < w.len() {
+        if k >= t.len() { return false }
+        let c = t[k]
+        k += 1
+        if alt && c == '\'' {
+            if i + 3 > w.len() || w[i] != 0xe2 || w[i + 1] != 0x80 || w[i + 2] != 0x99 { return false }
+            i += 3
+            continue
+        }
+        if lower_byte(c) != lower_byte(w[i]) { return false }
+        i += 1
+    }
+    k + 1 < t.len() && t[k] == '-' && t[k + 1] == '>'
+}
+
+/// The slot for `w`, or 0.
+@overflow(wrap)
+fn find_slot(slots: [u64], own: [u8], w: [u8], hash: u64) -> u64 {
+    let mask = slots.len() - 1
+    let i = hash & mask
+    while slots[i] != 0 {
+        if slots[i] >> 32 == hash >> 32 && is_entry_for(slots[i], w, own) { return slots[i] }
+        i = (i + 1) & mask
+    }
+    0
+}
+
+/// A later entry for the same word replaces the earlier one.
+fn insert(mut slots: Vec<u64>, own: [u8], w: [u8], entry: u64) {
+    let hash = hash_of(w)
+    let mask = slots.len() - 1
+    let i = hash & mask
+    while slots[i] != 0 && !(slots[i] >> 32 == hash >> 32 && is_entry_for(slots[i], w, own)) { i = (i + 1) & mask }
+    slots[i] = (hash >> 32) << 32 | entry
+}
+
+/// The position of the `->` of the line at `at`, or the end of the line.
+@overflow(wrap)
+fn arrow(t: [u8], at: u64, end: u64) -> u64 {
+    let k = at
+    while k + 1 < end { if t[k] == '-' && t[k + 1] == '>' { return k }; k += 1 }
+    end
+}
+
+fn Dict.build(sources: Vec<Source>, move own: std.bytes.Bytes, move ignored: Set<str>) -> Dict fails { BadDictionary } {
+    let most: u64 = 0
+    for s in sources { most += with_text(s.id, own) { t => most_entries(t[s.from..s.to]) } }
+    // At most two thirds full, so that a search always ends at an empty slot.
+    let size: u64 = 1024
+    while size * 2 < most * 3 { size *= 2 }
+    let slots: Vec<u64> = Vec.filled(size, 0)
+    for s in sources { with_text(s.id, own) { t => add_lines(mut slots, own, t, s)? }? }
+    Dict { slots, own, ignored }
+}
+
+/// No fewer than the entries in `d`: one for each line and one more for each apostrophe.
+@overflow(wrap)
+fn most_entries(d: [u8]) -> u64 {
+    let n: u64 = 1
+    for b in d { if b == '\n' || b == '\'' { n += 1 } }
+    n
+}
+
+fn add_lines(mut slots: Vec<u64>, own: [u8], t: [u8], s: Source) fails { BadDictionary } {
+    let curly = std.bytes.Bytes.new()
+    let at = s.from
+    while at < s.to {
+        let end = std.bytes.find_byte(t, at, s.to, '\n')
+        let mid = arrow(t, at, end)
+        if mid == end || (s.id == OWN && arrow(t, mid + 2, end) != end) {
+            fail BadDictionary { why: "expected one '->' in dictionary line '${text_of(t[at..end])}'" }
+        }
+        let entry = s.id << OFFSET_BITS | at
+        let w = t[at..mid]
+        insert(mut slots, own, w, entry)
+        if std.bytes.find_byte(w, 0, w.len(), '\'') < w.len() {
+            curly.clear()
+            for b in w { if b == '\'' { let _ = curly.push_scalar(0x2019) } else { curly.push_byte(b) } }
+            insert(mut slots, own, curly, entry | ALT)
+        }
+        at = end + 1
+    }
+}
+
+/// The slot for lowercase `w`, or 0 when it is unknown or ignored.
+fn Dict.slot(d: Dict, w: str) -> u64 {
+    let s = find_slot(d.slots, d.own, w, hash_of(w))
+    if s != 0 && !d.ignored.is_empty() && d.ignored.contains(w) { 0 } else { s }
+}
+
+fn Dict.has(d: Dict, w: str) -> bool { d.slot(w) != 0 }
+
+/// Reads the entry a slot points to.
+fn Dict.entry(d: Dict, slot: u64) -> Entry {
+    let data = with_text(source_of(slot), d.own) { t =>
+        let at = slot & OFFSET_MASK
+        let end = std.bytes.find_byte(t, at, t.len(), '\n')
+        lower(trim(t[arrow(t, at, end) + 2..end]))
+    }
+    if (slot & ALT) != 0 { data = data.replace("'", "’") }
+    let comma = std.bytes.rfind_byte(data, ',') ?? data.len()
+    if comma == data.len() { return Entry { fix: true, data, reason: "" } }
+    Entry { fix: false, data: data[0..comma].clone(), reason: trim(data[comma + 1..data.len()]) }
+}
+
+/// The first word at or after `from` that is in the dictionary, ignored words included. `start == end` when none is.
+fn Dict.next_hit(d: Dict, text: [u8], from: u64) -> Word {
+    let slots: [u64] = d.slots
+    let own: [u8] = d.own
+    let mask = slots.len() - 1
+    let low = std.bytes.Bytes.new()
+    let at = from
+    while true {
+        let w = next_word(text, at)
+        if w.start == w.end { return w }
+        if w.ascii {
+            if slots[w.hash & mask] != 0 && find_slot(slots, own, text[w.start..w.end], w.hash) != 0 { return w }
+        } else {
+            low.clear()
+            lower_into(text[w.start..w.end], mut low)
+            if find_slot(slots, own, low, hash_of(low)) != 0 { return w }
+        }
+        at = w.end
+    }
+    Word { start: 0, end: 0, hash: 0, ascii: true }
+}

@@ -1,0 +1,33 @@
+namespace spell
+
+priv fn split_words(s: str) -> str { std.text.join([s[w.start..w.end].clone() for w in all_words(s)], "|") }
+
+test "words hold letters, digits, marks and both apostrophes" {
+    assert split_words("It's a re-do_1, (don’t)!") == "It's|a|re-do_1|don’t"
+    assert split_words("café日本 ½x é.") == "café日本|½x|é"
+    // A combining accent is not a letter for Python's `\w`.
+    assert split_words("e\u{301}t") == "e|t"
+    assert split_words("") == ""
+}
+
+test "corrections take the case of the word" {
+    assert fix_case("Teh", "the") == "The"
+    assert fix_case("TEH", "the") == "THE"
+    assert fix_case("teh", "the") == "the"
+    assert fix_case("tEh", "the") == "the"
+    assert fix_case("Nd", "and, 2nd") == "And, 2nd"
+    assert fix_case("ND", "and, 2nd") == "AND, 2ND"
+    assert fix_case("Écrue", "écru") == "Écru"
+}
+
+test "a correction replaces whole words only" {
+    assert replace_word("teh xteh teh-x _teh teh", "teh", "the") == "the xteh the-x _teh the"
+    assert replace_word("éteh teh", "teh", "the") == "éteh the"
+    assert replace_word("-teh", "-teh", "x") == "-teh"
+}
+
+test "white space is trimmed as in Python" {
+    assert trim("\u{1c} \u{a0}a b\u{3000}\u{2028}") == "a b"
+    assert trim_right(" a\r\n") == " a"
+    assert trim(" \t") == ""
+}

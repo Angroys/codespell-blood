@@ -1,0 +1,242 @@
+/// codespell-blood: finds and corrects common misspellings in text files.
+///
+/// A port of codespell 2.4.3. Copyright (C) 2010-2011 Lucas De Marchi; Copyright (C) 2011 ProFUSION embedded systems.
+/// This program is free software; you can redistribute it and/or modify it under the terms of version 2 of the GNU
+/// General Public License as published by the Free Software Foundation. It comes WITHOUT ANY WARRANTY. See LICENSE.
+namespace spell
+
+const VERSION: str = "codespell-blood 0.1.0 (codespell 2.4.3 dictionaries)\n"
+
+const SHORT_USAGE: str = "usage: codespell-blood [OPTIONS] [FILE or FOLDER ...]"
+
+const HELP: str = """
+usage: codespell-blood [OPTIONS] [FILE or FOLDER ...]
+
+Finds common misspellings in text files. Checks the current folder when no file is given; - is standard input.
+Exit status: 0 nothing found, 65 misspellings left, 64 or 2 wrong use, 78 bad config file.
+
+  -w, --write-changes          correct files in place where there is one correction
+  -S, --skip LIST              files and folders to skip; patterns such as *.svg work
+  -L, --ignore-words-list LIST words to ignore
+  -I, --ignore-words FILES     files with words to ignore, one on each line
+  -x, --exclude-file FILES     files with whole lines to ignore
+      --ignore-regex PATTERN   treat matching text as a space
+      --uri-ignore-words-list LIST  words to ignore in web and mail addresses; * for all
+      --ignore-sic             ignore a word that [sic] follows
+  -D, --dictionary FILES       use these dictionaries; - is the built-in one
+      --builtin LIST           built-in dictionaries (default: clear,rare), or all:
+                               clear, rare, informal, usage, code, names,
+                               en-GB_to_en-US, en_to_en-OX
+  -H, --check-hidden           also check hidden files and folders
+  -f, --check-filenames        also check file names
+  -s, --summary                count each word at the end
+      --count                  print the number of misspellings to standard error
+  -A, -B, -C LINES             show lines after, before or around each misspelling
+      --stdin-single-line      one line for each misspelling in standard input
+  -q, --quiet-level LEVEL      sum of what to hide (default 34): 1 wrong encodings, 2 binary files,
+                               4 disabled corrections, 8 words with several corrections,
+                               16 corrected files, 32 config files
+  -c, --enable-colors, -d, --disable-colors
+      --config FILE            also read this file; setup.cfg and .codespellrc are always read
+      --toml FILE              also read this file; pyproject.toml is always read
+  -h, --help, --version
+
+LIST and FILES are separated by commas. A comment "codespell:ignore" ignores its line, with words behind it only
+those words; "codespell:ignore-next-line" does so for the line below.
+"""
+
+const FOUND: u8 = 65
+const BAD_USAGE: u8 = 64
+const BAD_ARGUMENT: u8 = 2
+const BAD_CONFIG: u8 = 78
+
+/// Settings from the config files, and the names of the INI files that had some.
+fn read_configs(o: Options) -> (Vec<Setting>, Vec<str>) needs { std.sys.Fs } fails { BadConfig, Broken } {
+    let all: Vec<Setting> = []
+    let used: Vec<str> = []
+    let tomls: Vec<str> = []
+    if is_file("pyproject.toml") { tomls.push("pyproject.toml") }
+    if o.last("toml") is .Some(f) { tomls.push(f) }
+    for f in tomls {
+        let d = try { std.sys.Fs.read(f)? } catch { std.sys.IoError { kind, path: _ } => fail Broken { why: "$f: ${kind.message()}" } }
+        if read_toml(d, f)? is .Some(more) { merge(mut all, more) }
+    }
+    let inis: Vec<str> = ["setup.cfg", ".codespellrc"]
+    if o.last("config") is .Some(f) { inis.push(f) }
+    for f in inis {
+        // As in the original, a file that can't be opened is left out.
+        let d = std.sys.Fs.read(f) catch { std.sys.IoError { .. } => continue }
+        let text = std.bytes.to_str(unix_breaks(d)) catch { _ => fail Broken { why: "$f is not UTF-8" } }
+        if read_ini(text, f)? is .Some(more) { merge(mut all, more); used.push(f.clone()) }
+    }
+    (all, used)
+}
+
+/// Reads a UTF-8 text file with every line break as `\n`.
+fn read_lines(name: str) -> str needs { std.sys.Fs } fails { Broken } {
+    let d = try { std.sys.Fs.read(name)? } catch { std.sys.IoError { kind, path: _ } => fail Broken { why: "$name: ${kind.message()}" } }
+    std.bytes.to_str(unix_breaks(d)) catch { _ => fail Broken { why: "$name is not UTF-8" } }
+}
+
+/// Words in lowercase are ignored in any case; others only as they are written.
+fn add_ignored(w: str, mut any: Set<str>, mut cased: Set<str>) { if w == lower(w) { let _ = any.insert(trim(w)) } else { let _ = cased.insert(trim(w)) } }
+
+fn build_dict(o: Options, move ignored: Set<str>) -> Dict needs { std.sys.Fs } fails { BadUsage, BadDictionary, Broken } {
+    let own = std.bytes.Bytes.new()
+    let sources: Vec<Source> = []
+    let given = o.list("dictionary")
+    if given.is_empty() { given.push("-") }
+    for name in given {
+        if name == "-" {
+            let picked: Vec<str> = []
+            for b in (o.last("builtin") ?? "clear,rare").split(",") {
+                if b == "all" { for x in BUILTIN { if !picked.contains(x) { picked.push(x.clone()) } } }
+                else if !picked.contains(b) { picked.push(b.clone()) }
+            }
+            picked.sort()
+            for b in picked {
+                let .Some(s) = builtin(b) else { fail BadUsage { why: "ERROR: Unknown builtin dictionary: $b" } }
+                sources.push(s)
+            }
+            continue
+        }
+        if !is_file(name) { fail BadUsage { why: "ERROR: cannot find dictionary file: $name" } }
+        let from = own.len()
+        lower_into(read_lines(name)?, mut own)
+        if own.len() > from && own.view_of()[own.len() - 1] != '\n' { own.push_byte('\n') }
+        if own.len() > OFFSET_MASK { fail Broken { why: "$name: the dictionaries are over 128 MB" } }
+        sources.push(Source { id: OWN, from, to: own.len() })
+    }
+    Dict.build(sources, own, ignored)?
+}
+
+fn at_least_zero(n: Option<i64>) -> u64 { if n is .Some(x) && x > 0 { x.to_u64() } else { 0 } }
+
+fn build_rules(o: Options, color: bool) -> Rules needs { std.sys.Fs } fails { BadUsage, BadDictionary, Broken } {
+    let blank: Option<regex.Matcher> = .None
+    if o.last("ignore-regex") is .Some(p) {
+        if !p.is_empty() {
+            blank = try { Option.Some(regex.Matcher.compile(p, regex.CompileOptions { ucp: true })?) } catch {
+                regex.Refused { why, .. } => fail BadUsage { why: "ERROR: invalid --ignore-regex \"$p\" ($why)" }
+            }
+        }
+    }
+    let any: Set<str> = Set.new()
+    let cased: Set<str> = Set.new()
+    for v in o.all("ignore-words-list") { for w in v.split(",") { add_ignored(trim(w), mut any, mut cased) } }
+    for f in o.list("ignore-words") {
+        if !is_file(f) { fail BadUsage { why: "ERROR: cannot find ignore-words file: $f" } }
+        for w in read_lines(f)?.split("\n") { add_ignored(trim(w), mut any, mut cased) }
+    }
+    let address_words: Set<str> = Set.new()
+    for v in o.all("uri-ignore-words-list") { for w in v.split(",") { address_words.insert(trim(w)) } }
+    let dict = build_dict(o, any)?
+    let around = o.number("context")
+    let before = o.number("before-context")
+    let after = o.number("after-context")
+    if around.is_some() && (before.is_some() || after.is_some()) {
+        fail BadUsage { why: "ERROR: --context/-C cannot be used together with --context-before/-B or --context-after/-A" }
+    }
+    let context: Option<(u64, u64)> = .None
+    if around.is_some() { context = .Some((at_least_zero(around), at_least_zero(around))) }
+    else if before.is_some() || after.is_some() { context = .Some((at_least_zero(before), at_least_zero(after))) }
+    let excluded: Set<str> = Set.new()
+    for f in o.list("exclude-file") { for l in read_lines(f)?.split("\n") { excluded.insert(trim_right(l)) } }
+    Rules {
+        dict, cased, excluded, address_words, blank, context
+        skip: Globs.new(o.list("skip"))
+        write: o.has("write-changes")
+        names: o.has("check-filenames")
+        hidden: o.has("check-hidden")
+        sic: o.has("ignore-sic")
+        single_line: o.has("stdin-single-line")
+        quiet: (o.number("quiet-level") ?? 34).to_u64()
+        paint: Paint.new(color)
+    }
+}
+
+/// The totals by word: the count ends in column 15, or just past a longer word as Python's format gives it.
+fn summary(counts: Map<str, u64>) -> str {
+    let words = counts.keys()
+    words.sort()
+    let lines: Vec<str> = []
+    for w in words {
+        let line = w.clone()
+        let n = "${counts.lookup(w) ?? 0}"
+        let size = scalars(w).len()
+        let width = if size < 15 { 15 - size } else { size - 15 }
+        for _ in n.len()..std.num.max(width, n.len()) { line.push(" ") }
+        line.push(n)
+        lines.push(line)
+    }
+    std.text.join(lines, "\n")
+}
+
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } {
+    try {
+        let o = Options.new()
+        o.read(args)?
+        if o.has("help") { std.sys.Stdio.write_out(HELP)?; return 0 }
+        if o.has("version") { std.sys.Stdio.write_out(VERSION)?; return 0 }
+        let (settings, used) = read_configs(o)?
+        if !settings.is_empty() {
+            // Settings first, then the command line over them.
+            o = Options.new()
+            o.read(to_args(settings))?
+            if o.has("help") { std.sys.Stdio.write_out(HELP)?; return 0 }
+            if o.has("version") { std.sys.Stdio.write_out(VERSION)?; return 0 }
+            o.read(args)?
+        }
+        let color = if o.has("enable-colors") { true } else if o.has("disable-colors") { false } else { std.sys.Stdio.is_tty(1) }
+        let t = Totals { bad: 0, counts: Map.new(), out: std.io.StdoutWriter.new() }
+        if ((o.number("quiet-level") ?? 34) & 32) == 0 && !used.is_empty() {
+            t.out.write_str("Used config files:\n")?
+            for i in 0..used.len() { t.out.write_str("    ${i + 1}: ${used[i]}\n")? }
+            t.out.flush()?
+        }
+        let r = build_rules(o, color)?
+        let files = o.files.clone()
+        if files.is_empty() { files.push(".") }
+        files.sort()
+        let ok = true
+        let raw = std.bytes.Bytes.new()
+        for f in files {
+            if is_hidden(f, r) { continue }
+            let kind = kind_of(f)
+            if kind is .Some(.Dir) { if !check_folder(r, mut t, f, mut raw)? { ok = false } }
+            else if r.skip.match_any(f) { continue }
+            else if f == "-" { check_input(r, mut t)? }
+            else if !check_file(r, mut t, f, kind is .Some(.File), mut raw)? { ok = false }
+        }
+        if o.has("summary") { t.out.write_str("\n-------8<-------\nSUMMARY:\n${summary(t.counts)}\n")? }
+        t.out.flush()?
+        if o.has("count") { std.sys.Stdio.eprintln("${t.bad}") }
+        if !ok { 1 } else if t.bad > 0 { FOUND } else { 0 }
+    } catch {
+        BadUsage { why } => {
+            if why.starts_with("ERROR: ") {
+                std.sys.Stdio.eprintln(why)
+                std.sys.Stdio.write_out("$SHORT_USAGE\n") catch { _ => {} }
+                BAD_USAGE
+            } else { std.sys.Stdio.eprintln("$SHORT_USAGE\ncodespell-blood: error: $why"); BAD_ARGUMENT }
+        }
+        BadConfig { why } => { std.sys.Stdio.eprintln("ERROR: ill-formed config file: $why"); BAD_CONFIG }
+        BadDictionary { why } => { std.sys.Stdio.eprintln("ERROR: $why"); 1 }
+        Broken { why } => { std.sys.Stdio.eprintln("ERROR: $why"); 1 }
+        BadInput {} => { std.sys.Stdio.eprintln("ERROR: standard input is not UTF-8"); 1 }
+        std.sys.IoError { kind, path } => { if !(kind is .BrokenPipe) { std.sys.Stdio.eprintln("ERROR: $path: ${kind.message()}") }; 1 }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc } {
+        let args: Vec<str> = []
+        for raw in std.os.args_bytes() {
+            match (try raw.to_str()) {
+                .Ok(s) => args.push(s)
+                .Err(_) => { std.sys.Stdio.eprintln("codespell-blood: error: an argument is not valid UTF-8"); return BAD_ARGUMENT }
+            }
+        }
+        run(args)
+    }
+}

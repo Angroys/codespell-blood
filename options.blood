@@ -1,0 +1,158 @@
+/// The command line, read with the rules of Python's `argparse`: short options can be joined, long ones shortened.
+namespace spell
+
+/// How an option is read.
+@derive(Copy)
+enum Takes {
+    Nothing
+    /// A text; it can be given more than once.
+    Text
+    Number
+    /// Known, but not supported here.
+    Missing
+    MissingText
+}
+
+struct Opt { name: str, short: str, takes: Takes }
+
+struct Options {
+    /// Options without a value, by long name.
+    on: Set<str>
+    texts: Map<str, Vec<str>>
+    numbers: Map<str, i64>
+    files: Vec<str>
+}
+
+struct BadUsage { why: str }
+
+fn opt(name: str, short: str, takes: Takes) -> Opt { Opt { name: name.clone(), short: short.clone(), takes } }
+
+fn known() -> Vec<Opt> {
+    [
+        opt("help", "h", .Nothing), opt("version", "", .Nothing), opt("disable-colors", "d", .Nothing), opt("enable-colors", "c", .Nothing),
+        opt("write-changes", "w", .Nothing), opt("dictionary", "D", .Text), opt("builtin", "", .Text), opt("ignore-regex", "", .Text),
+        opt("ignore-multiline-regex", "", .MissingText), opt("ignore-words", "I", .Text), opt("ignore-words-list", "L", .Text),
+        opt("uri-ignore-words-list", "", .Text), opt("regex", "r", .MissingText), opt("uri-regex", "", .MissingText),
+        opt("summary", "s", .Nothing), opt("count", "", .Nothing), opt("skip", "S", .Text), opt("exclude-file", "x", .Text),
+        opt("interactive", "i", .Number), opt("quiet-level", "q", .Number), opt("hard-encoding-detection", "e", .Missing),
+        opt("check-filenames", "f", .Nothing), opt("check-hidden", "H", .Nothing), opt("after-context", "A", .Number),
+        opt("before-context", "B", .Number), opt("context", "C", .Number), opt("ignore-sic", "", .Nothing),
+        opt("stdin-single-line", "", .Nothing), opt("config", "", .Text), opt("toml", "", .Text),
+    ]
+}
+
+fn Options.new() -> Options { Options { on: Set.new(), texts: Map.new(), numbers: Map.new(), files: [] } }
+
+fn Options.has(o: Options, name: str) -> bool { o.on.contains(name) }
+
+/// Every value given for `name`.
+fn Options.all(o: Options, name: str) -> Vec<str> { o.texts.lookup(name) ?? [] }
+
+/// The last value given for `name`.
+fn Options.last(o: Options, name: str) -> Option<str> {
+    let v = o.all(name)
+    if v.is_empty() { .None } else { .Some(v[v.len() - 1].clone()) }
+}
+
+fn Options.number(o: Options, name: str) -> Option<i64> { o.numbers.lookup(name) }
+
+/// The values for `name`, split at commas.
+fn Options.list(o: Options, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for v in o.all(name) { for p in v.split(",") { if !p.is_empty() { out.push(trim(p)) } } }
+    out
+}
+
+/// Looks like `-5` or `-.5`, which is a value and not an option.
+fn is_negative(a: str) -> bool {
+    if a.len() < 2 { return false }
+    for i in 1..a.len() { let c = a.byte(i); if !((c >= '0' && c <= '9') || c == '.') { return false } }
+    a != "-."
+}
+
+/// The option that `a` starts with, or `None` for a plain word.
+fn find_option(a: str, all: Vec<Opt>) -> Option<u64> fails { BadUsage } {
+    if a.starts_with("--") {
+        let name = a[2..a.find("=") ?? a.len()].clone()
+        let close: Vec<u64> = []
+        for i in 0..all.len() {
+            if all[i].name == name { return .Some(i) }
+            if all[i].name.starts_with(name) { close.push(i) }
+        }
+        if close.len() > 1 {
+            fail BadUsage { why: "ambiguous option: $a could match ${std.text.join(["--${all[i].name}" for i in close], ", ")}" }
+        }
+        return if close.len() == 1 { .Some(close[0]) } else { .None }
+    }
+    let letter = a[1..1 + char_at(a, 1).len].clone()
+    for i in 0..all.len() { if all[i].short == letter { return .Some(i) } }
+    .None
+}
+
+fn is_option(a: str, all: Vec<Opt>) -> bool fails { BadUsage } {
+    if a.len() < 2 || !a.starts_with("-") { return false }
+    if a == "--" || find_option(a, all)?.is_some() { return true }
+    !is_negative(a) && !a.contains(" ")
+}
+
+/// Adds `args` to `o`. Reading stops at `--help` and `--version`.
+fn Options.read(mut o: Options, args: Vec<str>) fails { BadUsage } {
+    let all = known()
+    let unknown: Vec<str> = []
+    let files: Vec<str> = []
+    // argparse takes file names from one place only: `a.txt -w b.txt` is refused.
+    let done = false
+    let plain = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if a.starts_with("@") && !plain { fail BadUsage { why: "reading options from a file ($a) is not supported" } }
+        if plain || !is_option(a, all)? { if done { unknown.push(a) } else { files.push(a) }; continue }
+        if a == "--" { plain = true; continue }
+        if !files.is_empty() { done = true }
+        let .Some(n) = find_option(a, all)? else { unknown.push(a); continue }
+        let long = a.starts_with("--")
+        // The text joined to the option, as in `--skip=x`, `-Sx` and `-wS x`.
+        let rest: Option<str> = if long {
+            let eq = a.find("=") ?? a.len()
+            if eq < a.len() { .Some(a[eq + 1..a.len()].clone()) } else { .None }
+        } else if a.len() > 2 { .Some(a[2..a.len()].clone()) } else { .None }
+        while true {
+            let p = all[n]
+            let shown = if p.short.is_empty() { "--${p.name}" } else { "-${p.short}/--${p.name}" }
+            if p.takes is .Missing | .MissingText { fail BadUsage { why: "argument $shown: not supported by codespell-blood" } }
+            if p.takes is .Nothing {
+                o.set(p.name)
+                if p.name == "help" || p.name == "version" { return }
+                let .Some(more) = rest else { break }
+                let next = if long { Option<u64>.None } else { find_option("-$more", all)? }
+                let .Some(m) = next else { fail BadUsage { why: "argument $shown: ignored explicit argument '$more'" } }
+                n = m
+                rest = if more.len() > 1 { .Some(more[1..more.len()].clone()) } else { .None }
+                continue
+            }
+            let value = if rest is .Some(v) {
+                if !long && v.starts_with("=") { v[1..v.len()].clone() } else { v.clone() }
+            } else if i < args.len() && !is_option(args[i], all)? { i += 1; args[i - 1].clone() } else {
+                fail BadUsage { why: "argument $shown: expected one argument" }
+            }
+            if p.takes is .Text { o.texts.push_entry(p.name.clone(), value); break }
+            let number = try { std.num.parse_i64(value.trim())? } catch { _ => fail BadUsage { why: "argument $shown: invalid int value: '$value'" } }
+            let top: i64 = if p.name == "quiet-level" { 63 } else if p.name == "interactive" { 3 } else { std.i64.MAX }
+            if top < std.i64.MAX && (number < 0 || number > top) { fail BadUsage { why: "argument $shown: invalid choice: '$value' (choose from 0 to $top)" } }
+            if p.name == "interactive" && number > 0 { fail BadUsage { why: "argument $shown: not supported by codespell-blood" } }
+            o.numbers.insert(p.name.clone(), number)
+            break
+        }
+    }
+    if !unknown.is_empty() { fail BadUsage { why: "unrecognized arguments: ${std.text.join(unknown, " ")}" } }
+    o.files = files
+}
+
+fn Options.set(mut o: Options, name: str) {
+    // The later of the two color options wins.
+    if name == "enable-colors" { let _ = o.on.remove("disable-colors") }
+    if name == "disable-colors" { let _ = o.on.remove("enable-colors") }
+    let _ = o.on.insert(name.clone())
+}

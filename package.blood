@@ -1,0 +1,13 @@
+Package {
+    name: "spell"
+    version: "0.1.0"
+    entry: "spell.main"
+    toolchain: "0.0.23"
+    caps: [.Env, .Fs, .Stdio]
+    // Only for std.os.Libc: folders are read in disk order, as the original does.
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "regex", source: .Blood }
+        Dep { name: "toml", source: .Blood }
+    ]
+}
