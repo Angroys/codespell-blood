@@ -1,0 +1,113 @@
+/// Options from `setup.cfg`, `.codespellrc` and `pyproject.toml`.
+namespace spell
+
+struct BadConfig { why: str }
+
+/// One option of a `[codespell]` section, in the order of the file.
+struct Setting { key: str, value: str }
+
+/// Reads the `[codespell]` section of an INI file by the rules of Python's `configparser`; `None` when there is none.
+fn read_ini(text: str, file: str) -> Option<Vec<Setting>> fails { BadConfig } {
+    let ours: Vec<Setting> = []
+    let shared: Vec<Setting> = []
+    let found = false
+    let seen: Set<str> = Set.new()
+    let keys: Set<str> = Set.new()
+    let section = ""
+    let open = false
+    // How far the current option is indented; deeper lines continue it.
+    let depth: u64 = 0
+    let lines = text.split("\n")
+    for n in 0..lines.len() {
+        let line = lines[n].clone()
+        let value = trim(line)
+        let comment = value.starts_with("#") || value.starts_with(";")
+        if comment { continue }
+        if value.is_empty() { if open { extend(section, mut ours, mut shared, "") }; continue }
+        let indent: u64 = 0
+        while is_space(char_at(line, indent).c) { indent += char_at(line, indent).len }
+        if open && indent > depth { extend(section, mut ours, mut shared, value); continue }
+        depth = indent
+        let close = std.bytes.rfind_byte(value, ']') ?? 0
+        if value.starts_with("[") && close > 1 {
+            section = value[1..close].clone()
+            open = false
+            if section != "DEFAULT" && !seen.insert(section.clone()) { fail BadConfig { why: "$file: line ${n + 1}: section '$section' already exists" } }
+            if section == "codespell" { found = true }
+            continue
+        }
+        if section.is_empty() { fail BadConfig { why: "$file: line ${n + 1}: File contains no section headers." } }
+        let mid = std.num.min(value.find("=") ?? value.len(), value.find(":") ?? value.len())
+        if mid == value.len() || mid == 0 { fail BadConfig { why: "Source contains parsing errors: '$file'\n\t[line ${n + 1}]: '$line'" } }
+        let key = lower(trim(value[0..mid]))
+        if !keys.insert("$section\n$key") { fail BadConfig { why: "$file: line ${n + 1}: option '$key' in section '$section' already exists" } }
+        open = true
+        let s = Setting { key, value: trim(value[mid + 1..value.len()]) }
+        if section == "codespell" { ours.push(s) } else if section == "DEFAULT" { shared.push(s) }
+    }
+    if !found { return .None }
+    for s in shared { if !has_key(ours, s.key) { ours.push(s.clone()) } }
+    for s in mut ours { s.value = trim_right(s.value) }
+    .Some(ours)
+}
+
+fn has_key(all: Vec<Setting>, key: str) -> bool {
+    for s in all { if s.key == key { return true } }
+    false
+}
+
+fn extend(section: str, mut ours: Vec<Setting>, mut shared: Vec<Setting>, more: str) {
+    if section == "codespell" { add_line(mut ours, more) } else if section == "DEFAULT" { add_line(mut shared, more) }
+}
+
+fn add_line(mut to: Vec<Setting>, more: str) {
+    if to.is_empty() { return }
+    let last = to.len() - 1
+    to[last].value.push("\n")
+    to[last].value.push(more)
+}
+
+struct Broken { why: str }
+
+/// Reads `[tool.codespell]` of a TOML file; `None` when there is none.
+fn read_toml(d: [u8], file: str) -> Option<Vec<Setting>> fails { BadConfig, Broken } {
+    let doc = try { toml.parse_bytes(d)? } catch { toml.Error { line, msg, .. } => fail Broken { why: "$file: line $line: $msg" } }
+    let .Some(tool) = doc.get("tool") else { return .None }
+    let .Some(table) = tool.get("codespell") else { return .None }
+    let out: Vec<Setting> = []
+    match table {
+        .Table(entries) => {
+            for e in entries {
+                let key = lower(e.key)
+                match e.value {
+                    .Bool(on) => if on { out.push(Setting { key, value: "" }) }
+                    .Array(items) => {
+                        let parts: Vec<str> = []
+                        for i in items { if i is .Str(s) { parts.push(s.clone()) } else { fail Broken { why: "$file: '$key' must be a list of texts" } } }
+                        out.push(Setting { key, value: std.text.join(parts, ",") })
+                    }
+                    .Str(s) => out.push(Setting { key, value: s.clone() })
+                    .Int(n) => out.push(Setting { key, value: "$n" })
+                    _ => fail Broken { why: "$file: '$key' has a value of the wrong kind" }
+                }
+            }
+        }
+        _ => fail BadConfig { why: "$file: [tool.codespell] must be a table" }
+    }
+    .Some(out)
+}
+
+/// Puts later settings over earlier ones, keeping the place of the first.
+fn merge(mut into: Vec<Setting>, more: Vec<Setting>) {
+    for s in more {
+        let found = false
+        for t in mut into { if t.key == s.key { t.value = s.value.clone(); found = true } }
+        if !found { into.push(s.clone()) }
+    }
+}
+
+fn to_args(all: Vec<Setting>) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in all { out.push("--${s.key}"); if !s.value.is_empty() { out.push(s.value.clone()) } }
+    out
+}

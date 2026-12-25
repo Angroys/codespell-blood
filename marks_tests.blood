@@ -1,0 +1,40 @@
+namespace spell
+
+priv fn words_of(line: str, tag: str) -> str {
+    if directive(line, tag) is .Some(w) { "[${std.text.join(w, " ")}]" } else { "none" }
+}
+
+test "ignore comments need a comment mark and may name words" {
+    assert words_of("x # codespell:ignore", TAG) == "[]"
+    assert words_of("x #codespell:ignore teh,,wich foo", TAG) == "[teh wich]"
+    assert words_of("x codespell:ignore", TAG) == "none"
+    assert words_of("x # codespell:ignored", TAG) == "none"
+    assert words_of("# codespell:ignore-next-line teh", TAG) == "none"
+    assert words_of("# codespell:ignore-next-line teh", NEXT_TAG) == "[teh]"
+    assert words_of("codespell:ignore # codespell:ignore a", TAG) == "[a]"
+}
+
+test "web and mail addresses are found" {
+    let line = "see https://teh.com/a, xhttp://b or <me.teh@${"wich"}.org.> a@-"
+    let found = [line[a.from..a.to].clone() for a in addresses(line)]
+    assert std.text.join(found, " ") == "https://teh.com/a, me.teh@${"wich"}.org"
+    assert blanked("a http://b c", addresses("a http://b c")) == "a   c"
+}
+
+test "sic counts only right after the word" {
+    assert has_sic("teh\" [SIC]", 3)
+    assert has_sic("teh’) [sic] x", 3)
+    assert !has_sic("teh a [sic]", 3)
+    assert !has_sic("teh [sic", 3)
+}
+
+priv fn glob(p: str, name: str) -> bool { Globs.new([p.clone()]).match_any(name) }
+
+test "skip patterns follow fnmatch" {
+    assert glob("*.txt", "a/b.txt") && !glob("*.txt", "a.txt~")
+    assert glob("?.md", "é.md") && !glob("?.md", "ab.md")
+    assert glob("[a-c]*", "bcd") && !glob("[!a-c]*", "bcd")
+    assert glob("[]a]", "]") && glob("a[b", "a[b") && glob("[a-]", "-")
+    assert !glob("[z-a]", "m") && glob("*a*b*", "xxaxxbxx") && !glob("*a*b", "ab_")
+    assert !Globs.new([]).match_any("a")
+}

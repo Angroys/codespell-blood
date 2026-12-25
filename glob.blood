@@ -1,0 +1,70 @@
+/// File name patterns with the rules of Python's `fnmatch`: `*`, `?`, `[abc]` and `[!abc]`; `*` also matches `/`.
+namespace spell
+
+struct Globs { patterns: Vec<Vec<u32>> }
+
+fn scalars(s: str) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(s.len())
+    for c in s.chars() { let n: u32 = c; out.push(n) }
+    out
+}
+
+fn Globs.new(patterns: Vec<str>) -> Globs { Globs { patterns: [scalars(p) for p in patterns] } }
+
+fn Globs.match_any(g: Globs, name: str) -> bool {
+    if g.patterns.is_empty() { return false }
+    let n = scalars(name)
+    for p in g.patterns { if glob_matches(p, n) { return true } }
+    false
+}
+
+/// The `]` that closes the set opened at `at`, or `None` when the `[` stands for itself.
+fn set_end(p: [u32], at: u64) -> Option<u64> {
+    let j = at + 1
+    if j < p.len() && p[j] == '!' { j += 1 }
+    if j < p.len() && p[j] == ']' { j += 1 }
+    while j < p.len() { if p[j] == ']' { return .Some(j) }; j += 1 }
+    .None
+}
+
+fn in_set(p: [u32], from: u64, to: u64, c: u32) -> bool {
+    let k = from
+    let negated = k < to && p[k] == '!'
+    if negated { k += 1 }
+    let hit = false
+    while k < to {
+        if k + 2 < to && p[k + 1] == '-' {
+            if c >= p[k] && c <= p[k + 2] { hit = true }
+            k += 3
+        } else {
+            if c == p[k] { hit = true }
+            k += 1
+        }
+    }
+    hit != negated
+}
+
+fn glob_matches(p: [u32], n: [u32]) -> bool {
+    let i: u64 = 0
+    let j: u64 = 0
+    // Where to resume after the last `*`.
+    let star: Option<(u64, u64)> = .None
+    while j < n.len() || i < p.len() {
+        if i < p.len() {
+            if p[i] == '*' { star = .Some((i + 1, j)); i += 1; continue }
+            if j < n.len() {
+                if p[i] == '?' { i += 1; j += 1; continue }
+                let close = if p[i] == '[' { set_end(p, i) } else { Option<u64>.None }
+                if close is .Some(e) {
+                    if in_set(p, i + 1, e, n[j]) { i = e + 1; j += 1; continue }
+                } else if p[i] == n[j] { i += 1; j += 1; continue }
+            }
+        }
+        let .Some(s) = star else { return false }
+        if s.1 >= n.len() { return false }
+        star = .Some((s.0, s.1 + 1))
+        i = s.0
+        j = s.1 + 1
+    }
+    true
+}
