@@ -1,13 +1,11 @@
-# codespell-blood
+# codespell-blood: a codespell alternative in Blood for finding misspellings in text files
 
-Finds and corrects common misspellings in text files. A port of [codespell](https://github.com/codespell-project/codespell)
-2.4.3 written only in [Blood](https://github.com/anomalyco/blood). It has the same dictionaries, output and exit codes,
-and is one program file that needs no Python.
-
-Blood is an early pre-alpha language, so expect rough edges. Commit your work before you use `-w`.
+codespell-blood is a port of [codespell](https://github.com/codespell-project/codespell) 2.4.3 written only in [Blood](https://github.com/anomalyco/blood) that finds and corrects common misspellings in text files. It keeps the same dictionaries, output, exit codes, and config files in a single binary that needs no Python. Because Blood is an early pre-alpha language, expect rough edges and commit your work before running `-w`.
 
 > **Not a full copy yet.** This first version does part of what codespell does. The goal is an exact copy, and the missing parts
 > are listed below.
+
+Part of [Mac on Blood](https://github.com/Angroys/mac-on-blood), a collection of open source tools and Python libraries rebuilt in Blood.
 
 ## Build
 
@@ -71,3 +69,17 @@ The dictionaries in `dictionary.blood` are codespell's, unchanged. They are deri
 under the [Creative Commons Attribution-ShareAlike 3.0 licence](LICENSE-DICTIONARY), not the GPL.
 
 Part of Mac on Blood.
+
+## Questions
+
+### Can codespell-blood replace codespell in a project?
+
+It handles basic checks and in-place fixes with the same dictionaries, exit codes, config files, and codespell:ignore comments, but it is a partial first version in pre-alpha Blood. It does not support --interactive, --regex, --uri-regex, --ignore-multiline-regex, --hard-encoding-detection, @FILE option files, or non-UTF-8 file names. It is an independent GPL-2.0 port not endorsed by the codespell project, so commit your work before using -w.
+
+### How fast is codespell-blood compared to codespell?
+
+In approximate benchmarks measured by this project on Apple silicon against codespell 2.4.3 on Python 3.15, checking a 25 MB folder took 0.09 s and 3.8 MB peak memory versus 1.20 s and 34.8 MB for codespell. Checking a 40 MB file took 0.15 s and 44.2 MB versus 1.78 s and 126.0 MB, though each whole file is held in memory while checked.
+
+### Does codespell-blood need Python or separate codespell dictionary files?
+
+No, it builds into one standalone binary with codespell's unchanged dictionaries in dictionary.blood, so it needs no Python at runtime. Building from source requires Blood 0.0.23 on Apple silicon and the Xcode Command Line Tools.
